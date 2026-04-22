@@ -1,0 +1,13 @@
+*.c text eol=lf
+*.h text eol=lf
+*.conf text eol=lf
+*.overlay text eol=lf
+*.dts text eol=lf
+*.dtsi text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.md text eol=lf
+*.rst text eol=lf
+*.txt text eol=lf

@@ -1,0 +1,16 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{c,h,conf,overlay,dts,dtsi,yml,yaml,cmake,md,rst,txt}]
+charset = utf-8
+end_of_line = lf
+
+[CMakeLists.txt]
+charset = utf-8
+end_of_line = lf
+

@@ -1,0 +1,1518 @@
+nRF52840 蓝牙心电设备开发文档
+说明：建议优先查阅同目录下的 Markdown 版本《nRF52840 蓝牙心电设备开发文档.md》，本文件保留为历史长文档。
+文档版本：V5.0
+编制日期：2026.04.21
+开发环境：VS Code + nRF Connect SDK v3.2.4 (Zephyr 4.2.99)
+主控芯片：nRF52840 (nrf52840wtkj 自定义板)
+心电前端：LH001-91 (24-bit ΔΣ ADC)
+通信方式：BLE 5.0+ (2Mbps PHY, DLE)
+外部存储：W25Q32 (4MB SPI NOR Flash, LittleFS)
+OTA 升级：MCUBoot + MCUmgr SMP over BLE (FOTA)
+
+================================================================================
+1 文档概述
+================================================================================
+
+本文档为基于 nRF52840 与 LH001-91 的蓝牙心电贴设备完整开发指南。
+涵盖六层软件架构 (Common→ENT→APP→SRV→DRV→HAL)、硬件引脚设计、
+BLE GATT 自定义服务协议、多线程实时采集与传输流程、Flash 存储录制、
+FOTA 空中固件升级、系统配置参数，适用于项目开发、代码审查及产品化。
+
+V5.0 更新要点（相对 V4.1）：
+  - 新增 FOTA 空中固件升级功能 (MCUBoot + MCUmgr SMP over BLE)
+  - MCUBoot 模式: Swap-using-move (对齐 Nordic 官方 l9_e5 示例)
+  - 一键配置: CONFIG_NCS_SAMPLE_MCUMGR_BT_OTA_DFU=y 自动启用全部 OTA 依赖
+  - 新增 pm_static.yml: 内部 Flash 分区锁定 (mcuboot 56KB + 双 slot 各 468KB)
+  - 新增 sysbuild.conf: 启用 MCUBoot bootloader
+  - 新增 sysbuild/mcuboot/prj.conf: MCUBoot 编译配置 (含 RTT 调试日志)
+  - 新增 VERSION 文件: Zephyr 5 字段版本号，用于 OTA 固件版本管理
+  - BLE 广播数据重构: SMP UUID 放入 ad[], ECG UUID + 名称放入 sd[]
+    解决 31 字节广播数据限制 (两个 128-bit UUID 超限)
+  - 日志模式: LOG_MODE_IMMEDIATE → LOG_MODE_DEFERRED (OTA 稳定性)
+  - ENT 层移除 boot_set_confirmed(): swap-move 模式由 NCS 自动确认镜像
+  - OTA 兼容性: nRF Device Manager 需 Android 11+ 测试，鸿蒙系统不兼容
+
+V4.1 更新要点（相对 V4.0）：
+  - 简化 AFE 驱动架构: 删除 hal_ecg_afe.h + drv_ecg_afe.c/h (3个文件)
+    drv_lh00191.h/c 直接暴露 drv_afe_* 接口，消除零价值透传层
+  - 新增 WS2812 RGB LED 驱动: drv_ws2812.h/c, SPI2 P0.17, Zephyr led_strip API
+  - SPI2 用途变更: LSM6DS3TR-C 预留 → WS2812 RGB LED
+  - drv_lh00191.c 函数重命名: hal_afe_* → drv_afe_*
+  - drv_board.c: hal_afe_init → drv_afe_init, 新增 drv_ws2812_init 调用
+
+V4.0 更新要点（相对 V3.0）：
+  - 重构为六层架构: Common / ENT / APP / SRV / DRV / HAL
+  - 严格单向依赖: ENT→APP→SRV→DRV→HAL，所有层共享 Common
+  - 新增 Common 层: common.h 统一定义 hal_status_t，common_codec.h 提供字节/BCD 编解码工具
+  - 新增 ENT 层: ent_main.c 系统入口，只调 app_init() + app_start()
+  - 新增 DRV 封装层: drv_ble / drv_storage / drv_gpio 封装 HAL 接口
+    SRV 层不再直接调用 HAL，消除跨层调用
+  - 链式初始化模式: app_init()→srv_init()→drv_init()→hal_board_init()
+    每层只调用下一层，严格单向
+  - HAL 层改为接口+实现: hal/*.h 接口 + hal/*_zephyr.c 实现
+  - 删除 hal_types.h: 类型分散到 common.h、hal_gpio.h、hal_ble.h
+  - 板级初始化重命名: hal_board_init() → drv_board_init() (移至 DRV 层)
+  - 目录重命名: service/ → srv/, driver/ → 拆分为 hal/ + drv/
+  - 新增链式初始化文件: app_init.c, srv_init.c, drv_init.c
+
+================================================================================
+2 系统架构总览
+================================================================================
+
+2.1 整体架构
+
+┌─────────────────────────────────────────────────────────────────────┐
+│                    手机 App / 上位机 (BLE Central)                    │
+│              GATT Client — 订阅 ECG 数据 / 下发控制命令               │
+└────────────────────────────┬────────────────────────────────────────┘
+                             │ BLE 5.0+ (2Mbps PHY, DLE, MTU=247)
+                             ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│ 0. Common (00_common/)      所有层共享，无依赖                           │
+│    common.h — hal_status_t, 标准类型                                   │
+│    common_codec.h — LE16/LE24 与 BCD 编解码小工具                      │
+├─────────────────────────────────────────────────────────────────────┤
+│ 1. ENT 层 (01_ent/)         系统入口，只调 APP 层                        │
+│    ent_main.c — main() → app_init() + app_start()                    │
+├─────────────────────────────────────────────────────────────────────┤
+│ 2. APP 层 (02_app/)         纯业务逻辑，零硬件/平台依赖                   │
+│    app_init.c       — 链式初始化: srv_init() + monitor_init()         │
+│    app_ecg_monitor.c — IDLE→CONNECTED→SAMPLING/RECORDING 状态机      │
+├─────────────────────────────────────────────────────────────────────┤
+│ 3. SRV 层 (03_srv/)         功能封装，仅调 DRV 层 + Zephyr 内核原语       │
+│    srv_init.c       — 链式初始化: drv_init() + svc_*_init()          │
+│    svc_ecg_acq.c    — DRDY 中断驱动, 采集线程 (优先-5)               │
+│    svc_ecg_ble.c    — FIFO→BLE Notify, TX 线程 (优先-2)             │
+│    svc_storage.c    — Flash 录制/管理, 文件列表/删除                  │
+├─────────────────────────────────────────────────────────────────────┤
+│ 4. DRV 层 (04_drv/)         设备驱动封装，调 HAL 层                      │
+│    drv_init.c       — 链式初始化: hal_*_init() + 设备初始化           │
+│    drv_board.c      — 板级初始化 (GPIO+SPI+AFE+I2C+LED+自检)         │
+│    drv_ble.c        — 封装 hal_ble, 提供 drv_ble_* 接口              │
+│    drv_storage.c    — 封装 hal_storage, 提供 drv_storage_* 接口      │
+│    drv_gpio.c       — 封装 hal_gpio ISR, 提供 drv_gpio_* 接口        │
+│    drv_lh00191.h/c  — LH001-91 AFE 驱动, 暴露 drv_afe_* 接口        │
+│    drv_ws2812.h/c   — WS2812 RGB LED 驱动 (Zephyr led_strip)        │
+├─────────────────────────────────────────────────────────────────────┤
+│ 5. HAL 层 (05_hal/)         硬件抽象接口 + 平台实现                       │
+│    接口头文件: hal_gpio.h  hal_spi.h  hal_i2c.h  hal_ble.h           │
+│               hal_storage.h  hal_board.h                              │
+│    平台实现:   hal_gpio_zephyr.c   hal_spi_zephyr.c                  │
+│               hal_i2c_zephyr.c   hal_ble_zephyr.c                    │
+│               hal_storage_zephyr.c                                    │
+└─────────────────────────────────────────────────────────────────────┘
+
+2.2 分层依赖规则
+
+  严格单向依赖: ENT → APP → SRV → DRV → HAL，所有层共享 Common
+  上层只能调用下一层，严禁跨层调用。
+
+┌──────────────┬──────────────────────────────────────────────────────┐
+│ 层级          │ 允许 #include                                        │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 0. Common    │ 无依赖 — <stdint.h>, <stdbool.h>, <stddef.h>        │
+│ (00_common/) │ 定义 hal_status_t、标准类型与轻量编解码工具            │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 1. ENT       │ "02_app/app_init.h", "00_common/common.h"            │
+│ (01_ent/)    │ 禁止调 SRV/DRV/HAL，禁止调 app 内部模块               │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 2. APP       │ "03_srv/srv_init.h", "03_srv/svc_*.h"               │
+│ (02_app/)    │ "00_common/app_config.h", "00_common/common.h"       │
+│              │ 禁止调 DRV/HAL，禁止 zephyr/drivers                  │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 3. SRV       │ "04_drv/drv_*.h", "03_srv/svc_*.h"                  │
+│ (03_srv/)    │ "00_common/app_config.h", "00_common/common.h"       │
+│              │ <zephyr/kernel.h> (线程/信号量/fifo/k_poll)          │
+│              │ 禁止调 HAL，禁止 zephyr/drivers、zephyr/bluetooth    │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 4. DRV       │ "05_hal/*.h", "04_drv/drv_*.h", "00_common/common.h" │
+│ (04_drv/)    │ 封装 HAL 接口，提供 drv_* 接口给 SRV 层              │
+│              │ 禁止 zephyr/drivers、zephyr/bluetooth                │
+├──────────────┼──────────────────────────────────────────────────────┤
+│ 5. HAL       │ 一切允许 — 定义接口 (.h) + 平台实现 (*_zephyr.c)     │
+│ (05_hal/)    │ 调用 Zephyr 驱动 API: zephyr/drivers, bluetooth     │
+└──────────────┴──────────────────────────────────────────────────────┘
+
+================================================================================
+3 硬件方案
+================================================================================
+
+3.1 核心器件选型
+
+┌────────────┬──────────────┬──────────────────────────────────────────┐
+│ 模块        │ 器件型号      │ 功能说明                                 │
+├────────────┼──────────────┼──────────────────────────────────────────┤
+│ 主控 MCU   │ nRF52840     │ 1MB Flash, 256KB RAM, BLE 5.0+, SPI×4   │
+│ 心电 AFE   │ LH001-91     │ 24-bit 高精度 ADC, SPI3 接口, 内置 PGA   │
+│ 加速度传感器│ LIS2DH12TR   │ I2C1 接口, 开发板测试用, 后续换电源管理   │
+│ 外部 Flash │ W25Q32       │ 4MB SPI NOR Flash, SPI0, LittleFS 文件系统│
+│ RGB LED   │ WS2812       │ SPI2 接口, P0.17, Zephyr led_strip 驱动  │
+│ IMU (预留) │ LSM6DS3TR-C  │ SPI2 原预留，已被 WS2812 替代             │
+│ 电源管理   │ LDO / BQ25120│ 3.3V 稳压, 锂电池充电管理                 │
+│ 供电电池   │ 3.7V 锂聚合物 │ 200~500mAh, 根据续航需求调整              │
+└────────────┴──────────────┴──────────────────────────────────────────┘
+
+3.2 nRF52840 实例分配
+
+  nRF52840 每组 SPI/I2C 共享一个硬件实例，不能同时启用：
+
+  ┌──────────┬───────────┬────────────────────────────────────┐
+  │ 实例编号  │ 外设类型    │ 用途                                │
+  ├──────────┼───────────┼────────────────────────────────────┤
+  │ 实例 0   │ SPI0      │ W25Q32 外部 Flash (LittleFS)       │
+  │          │ I2C0      │ 禁用 (与 SPI0 冲突)                 │
+  ├──────────┼───────────┼────────────────────────────────────┤
+  │ 实例 1   │ I2C1      │ LIS2DH12 / 电源管理芯片             │
+  │          │ SPI1      │ 禁用 (与 I2C1 冲突)                 │
+  ├──────────┼───────────┼────────────────────────────────────┤
+  │ 实例 2   │ SPI2      │ WS2812 RGB LED (P0.17 MOSI)        │
+  ├──────────┼───────────┼────────────────────────────────────┤
+  │ 实例 3   │ SPI3      │ LH001-91 ECG AFE                   │
+  └──────────┴───────────┴────────────────────────────────────┘
+
+3.3 引脚分配
+
+  LH001-91 ECG AFE (SPI3, P0.11-14 + P1.00-04):
+  ┌──────────────┬──────┬─────────────┬──────────────────────────────────┐
+  │ nRF52840 引脚│ 方向  │ LH001-91 引脚│ 功能描述                         │
+  ├──────────────┼──────┼─────────────┼──────────────────────────────────┤
+  │ P0.11        │ 输出  │ SCLK        │ SPI3 时钟                         │
+  │ P0.12        │ 输出  │ DIN         │ SPI3 MOSI (主出从入)              │
+  │ P0.13        │ 输入  │ DOUT        │ SPI3 MISO (主入从出)              │
+  │ P0.14        │ 输出  │ CS          │ SPI3 片选 (GPIO_ACTIVE_LOW)      │
+  │ P1.00        │ 输入  │ DRDY        │ 数据就绪中断 (下降沿触发)          │
+  │ P1.01        │ 输入  │ LO+         │ 导联脱落正极检测                   │
+  │ P1.02        │ 输入  │ LO-         │ 导联脱落负极检测                   │
+  │ P1.03        │ 输出  │ START       │ 启动连续采集控制                   │
+  │ P1.04        │ 输出  │ RESET       │ 芯片复位 (低电平有效)              │
+  └──────────────┴──────┴─────────────┴──────────────────────────────────┘
+
+  I2C1 (LIS2DH12 / 电源管理芯片, P0.28-30):
+  ┌──────────────┬──────┬─────────────┬──────────────────────────────────┐
+  │ nRF52840 引脚│ 方向  │ 器件引脚     │ 功能描述                          │
+  ├──────────────┼──────┼─────────────┼──────────────────────────────────┤
+  │ P0.28        │ 双向  │ SDA         │ I2C1 数据线 (400kHz Fast Mode)   │
+  │ P0.29        │ 输出  │ SCL         │ I2C1 时钟线                       │
+  │ P0.30        │ 输入  │ INT1        │ LIS2DH12 中断输出                 │
+  └──────────────┴──────┴─────────────┴──────────────────────────────────┘
+
+  W25Q32 外部 Flash (SPI0, P0.19-21 + P1.09):
+  ┌──────────────┬──────┬─────────────┬──────────────────────────────────┐
+  │ nRF52840 引脚│ 方向  │ Flash 引脚   │ 功能描述                          │
+  ├──────────────┼──────┼─────────────┼──────────────────────────────────┤
+  │ P0.19        │ 输出  │ CLK         │ SPI0 时钟 (8MHz)                  │
+  │ P0.20        │ 输出  │ DI          │ SPI0 MOSI                         │
+  │ P0.21        │ 输入  │ DO          │ SPI0 MISO                         │
+  │ P1.09        │ 输出  │ CS          │ SPI0 片选 (GPIO_ACTIVE_LOW)      │
+  └──────────────┴──────┴─────────────┴──────────────────────────────────┘
+
+  WS2812 RGB LED (SPI2, P0.17 + P0.22):
+  ┌──────────────┬──────┬─────────────┬──────────────────────────────────┐
+  │ P0.17        │ 输出  │ DIN         │ SPI2 MOSI (WS2812 数据输入)       │
+  │ P0.22        │ 输出  │ —           │ SPI2 SCK (硬件需要，未外接)        │
+  └──────────────┴──────┴─────────────┴──────────────────────────────────┘
+
+  LSM6DS3TR-C IMU (SPI2 原预留 P0.22-25, 已被 WS2812 替代):
+  ┌──────────────┬──────┬─────────────┬──────────────────────────────────┐
+  │ P0.22        │ 输出  │ SCK         │ SPI2 时钟 (10MHz, 预留)           │
+  │ P0.23        │ 输出  │ MOSI        │ SPI2 MOSI                         │
+  │ P0.24        │ 输入  │ MISO        │ SPI2 MISO                         │
+  │ P0.25        │ 输出  │ CS          │ SPI2 片选                         │
+  └──────────────┴──────┴─────────────┴──────────────────────────────────┘
+
+3.4 设备树 overlay 禁用项
+
+  在 nrf52840wtkj_nrf52840.overlay 中禁用冲突外设：
+    &i2c0  { status = "disabled"; };   // 实例0 已被 SPI0 占用
+    &spi1  { status = "disabled"; };   // 实例1 已被 I2C1 占用
+    &uart1 { status = "disabled"; };   // 未使用
+    &qspi  { status = "disabled"; };   // 释放 P0.19-23, P1.09 给 SPI0/SPI2
+
+================================================================================
+4 BLE GATT 服务设计
+================================================================================
+
+4.1 服务与特征值定义
+
+ECG 服务 UUID (128-bit, 小端序):
+  EEEE0100-0000-1000-8000-00805F9B34FB
+
+┌──────────────────┬──────────────────────────────┬──────────────┬────────────┐
+│ 特征值            │ UUID (128-bit LE)            │ 权限          │ 功能        │
+├──────────────────┼──────────────────────────────┼──────────────┼────────────┤
+│ ECG Data         │ EEEE0200-...-00805F9B34FB    │ Notify       │ 实时心电数据│
+│ ECG Control      │ EEEE0300-...-00805F9B34FB    │ WriteNoResp  │ 控制命令    │
+│ Lead Status      │ EEEE0400-...-00805F9B34FB    │ Read+Notify  │ 导联脱落    │
+│ Device Status    │ EEEE0500-...-00805F9B34FB    │ Read         │ 设备状态    │
+└──────────────────┴──────────────────────────────┴──────────────┴────────────┘
+
+GATT Attribute 内存布局 (BT_GATT_SERVICE_DEFINE 展开后):
+  [0]  PRIMARY_SERVICE (ECG Service)
+  [1]  CHARACTERISTIC decl (ECG Data)
+  [2]  CHARACTERISTIC value (ECG Data)    ← notify 目标, 索引 ECG_DATA_ATTR_IDX=2
+  [3]  CCC descriptor
+  [4]  CHARACTERISTIC decl (ECG Control)
+  [5]  CHARACTERISTIC value (ECG Control)
+  [6]  CHARACTERISTIC decl (Lead Status)
+  [7]  CHARACTERISTIC value (Lead Status) ← notify 目标, 索引 LEAD_STATUS_ATTR_IDX=7
+  [8]  CCC descriptor
+  [9]  CHARACTERISTIC decl (Device Status)
+  [10] CHARACTERISTIC value (Device Status)
+
+4.2 ECG 数据包格式 (Notify)
+
+┌──────────┬──────────┬──────────────────────────────────────────────┐
+│ Byte 0-1 │ Byte 2-4 │ Byte 5-7  │ ... │ Byte 59-61                │
+│ 序号(LE) │ 采样0    │ 采样1     │     │ 采样19                    │
+│ 16-bit   │ 24-bit   │ 24-bit    │     │ 24-bit                    │
+└──────────┴──────────┴──────────┴─────┴────────────────────────────┘
+
+  总包大小: 2 + 20×3 = 62 bytes
+  编码: 小端序 (Little Endian)
+  序号: 16-bit 无符号, 自动回绕, 接收端用于丢包检测
+  采样值: 24-bit 有符号 (符号扩展为 int32_t)
+
+4.3 控制指令格式 (Write without Response)
+
+┌──────────┬──────────────┐
+│ Byte 0   │ Byte 1+      │
+│ 命令码    │ 参数(可选)    │
+└──────────┴──────────────┘
+
+┌────────┬──────────────────────────────────────────────────────────┐
+│ 命令码  │ 功能                                                      │
+├────────┼──────────────────────────────────────────────────────────┤
+│ 0x01   │ START — 启动心电采集 (状态: CONNECTED → SAMPLING)         │
+│ 0x02   │ STOP  — 停止心电采集 (状态: SAMPLING → CONNECTED)         │
+│ 0x03   │ SET_SAMPLE_RATE — 参数: 0x00=250Hz, 0x01=500Hz          │
+│ 0x04   │ GET_STATUS — 请求设备状态 (调试用)                        │
+│ 0x05   │ RESET_LH00191 — 软件复位 LH001-91 芯片                   │
+│ 0x10   │ RECORD_START — 开始 Flash 录制 (CONNECTED → RECORDING)  │
+│ 0x11   │ RECORD_STOP  — 停止 Flash 录制 (RECORDING → CONNECTED)  │
+│ 0x12   │ SET_TIME — 设置时间 (6B BCD: YY MM DD HH MM SS)        │
+│ 0x13   │ LIST_FILES — 列出录制文件                                │
+│ 0x14   │ DELETE_FILE — 删除文件 (参数: 文件索引)                   │
+│ 0x15   │ STORAGE_STATUS — 查询存储空间和文件数                     │
+└────────┴──────────────────────────────────────────────────────────┘
+
+4.4 导联状态定义 (Read + Notify)
+
+  Bit 0: LO+ 状态 (1=脱落)
+  Bit 1: LO- 状态 (1=脱落)
+  Bit 2~7: 保留
+
+4.5 设备状态定义 (Read)
+
+  Bit 0: 工作状态 (0x00=空闲, 0x01=采样中, 0x02=录制中)
+  Bit 1~7: 保留
+
+4.6 BLE 连接参数
+
+┌──────────────────┬───────────┬──────────────────────────────────────┐
+│ 参数              │ 值         │ 说明                                 │
+├──────────────────┼───────────┼──────────────────────────────────────┤
+│ 连接间隔          │ 15~30ms   │ 12~24 (单位 1.25ms)                 │
+│ Slave Latency    │ 0         │ 不跳过连接事件 (实时传输)             │
+│ Supervision T.O. │ 4000ms    │ 400 (单位 10ms), 防止 0x08 断连      │
+│ 广播间隔          │ 100~200ms │ 160~320 (单位 0.625ms)              │
+│ TX MTU           │ 247       │ 协商后有效负载 244 bytes             │
+│ ACL TX Buffer    │ 3         │ CONFIG_BT_BUF_ACL_TX_COUNT=3        │
+│ BT RX 栈         │ 4096      │ CONFIG_BT_RX_STACK_SIZE=4096        │
+└──────────────────┴───────────┴──────────────────────────────────────┘
+
+  注: 连接参数通过两条路径生效，保证一致：
+    1. prj.conf Kconfig → GAP Preferred Connection Parameters
+    2. hal_ble_zephyr.c connected() 回调 → bt_conn_le_param_update()
+       (延迟 500ms 发起，兼容 iOS 设备)
+
+================================================================================
+5 软件系统设计
+================================================================================
+
+5.1 工程目录结构
+
+deom_ble/
+├── CMakeLists.txt                    # 构建配置
+├── prj.conf                          # Zephyr Kconfig 配置 (含 FOTA)
+├── sysbuild.conf                     # Sysbuild 配置 (MCUBoot 启用)
+├── pm_static.yml                     # Partition Manager 分区锁定 (OTA 双 slot)
+├── VERSION                           # 固件版本号 (OTA 版本管理)
+├── nrf52840wtkj_nrf52840.overlay     # 设备树 overlay (SPI0/3, I2C1)
+├── sysbuild/
+│   └── mcuboot/
+│       └── prj.conf                  # MCUBoot 编译配置 (RTT 日志, 体积优化)
+├── docs/
+│   └── nRF52840 蓝牙心电设备开发文档.txt
+└── src/
+    ├── 00_common/                    # 0. Common — 所有层共享
+    │   ├── common.h                  #   hal_status_t + 标准类型
+    │   ├── common_codec.h            #   LE16/LE24 与 BCD 编解码工具
+    │   └── app_config.h              #   应用全局配置 (UUID, 命令码, 参数)
+    ├── 01_ent/                       # 1. ENT — 系统入口
+    │   └── ent_main.c                #   main() → app_init() + app_start()
+    ├── 02_app/                       # 2. APP — 业务逻辑
+    │   ├── app_init.h / app_init.c   #   链式初始化: srv_init() + monitor_init()
+    │   └── app_ecg_monitor.c / .h    #   状态机
+    ├── 03_srv/                       # 3. SRV — 服务层 (功能封装)
+    │   ├── srv_init.h / srv_init.c   #   链式初始化: drv_init() + svc_*_init()
+    │   ├── svc_ecg_acq.c / .h        #   ECG 采集服务 (中断驱动)
+    │   ├── svc_ecg_ble.c / .h        #   BLE 发送服务
+    │   └── svc_storage.c / .h        #   存储录制服务
+    ├── 04_drv/                       # 4. DRV — 设备驱动封装
+    │   ├── drv_init.h / drv_init.c   #   链式初始化: hal_* + 设备初始化
+    │   ├── drv_board.h / drv_board.c #   板级初始化 (drv_board_init)
+    │   ├── drv_ble.h / drv_ble.c     #   封装 hal_ble
+    │   ├── drv_storage.h / drv_storage.c # 封装 hal_storage
+    │   ├── drv_gpio.h / drv_gpio.c   #   封装 hal_gpio ISR
+    │   ├── drv_lh00191.h / drv_lh00191.c # LH001-91 AFE 驱动 (drv_afe_*)
+    │   └── drv_ws2812.h / drv_ws2812.c # WS2812 RGB LED 驱动
+    └── 05_hal/                       # 5. HAL — 硬件抽象接口 + 平台实现
+        ├── hal_board.h               #   引脚定义 + hal_gpio_check_ready()
+        ├── hal_spi.h                 #   SPI 抽象接口
+        ├── hal_gpio.h                #   GPIO 抽象接口 + GPIO 类型定义
+        ├── hal_i2c.h                 #   I2C 抽象接口
+        ├── hal_ble.h                 #   BLE 抽象接口 + BLE 类型定义
+        ├── hal_storage.h             #   存储抽象接口
+        ├── hal_spi_zephyr.c          #   Zephyr SPI 实现
+        ├── hal_gpio_zephyr.c         #   Zephyr GPIO 实现
+        ├── hal_i2c_zephyr.c          #   Zephyr I2C 实现
+        ├── hal_ble_zephyr.c          #   Zephyr BLE 实现
+        └── hal_storage_zephyr.c      #   Zephyr LittleFS 存储实现
+
+5.2 核心模块职责
+
+┌─────────────────────┬──────────────────────────────────────────────┐
+│ 模块                 │ 核心职责                                      │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ common.h            │ hal_status_t 返回码，所有层共享                 │
+│ common_codec.h      │ 字节序与 BCD 编解码工具，供 APP/SRV 复用        │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ ent_main.c          │ main() 入口，只调 app_init() + app_start()     │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ app_init.c          │ APP 链式初始化: srv_init() + monitor_init()     │
+│ app_ecg_monitor.c   │ IDLE/CONNECTED/SAMPLING/RECORDING 四态状态机 │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ srv_init.c          │ SRV 链式初始化: drv_init() + svc_*_init()      │
+│ svc_ecg_acq.c       │ DRDY ISR→k_poll→SPI读取→累积20→打包→k_fifo  │
+│ svc_ecg_ble.c       │ k_fifo_get→drv_ble_send→释放内存              │
+│ svc_storage.c       │ 录制控制, 文件头管理, 文件列表缓存, 时间同步   │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ drv_init.c          │ DRV 链式初始化: drv_board_init()               │
+│ drv_board.c         │ 板级硬件初始化 (GPIO+SPI3+LH001-91+I2C1+LED+自检) │
+│ drv_ble.c           │ 封装 hal_ble, 回调映射, drv_ble_* 接口        │
+│ drv_storage.c       │ 封装 hal_storage, drv_storage_* 接口           │
+│ drv_gpio.c          │ 封装 hal_gpio ISR 注册, drv_gpio_* 接口       │
+│ drv_lh00191.c       │ drv_afe_* 实现: 24-bit读取+符号扩展+复位     │
+│ drv_ws2812.c        │ WS2812 RGB LED 驱动 (Zephyr led_strip 封装)  │
+├─────────────────────┼──────────────────────────────────────────────┤
+│ hal_board.h         │ 引脚定义 + hal_gpio_check_ready()              │
+│ hal_spi.h           │ SPI init/transfer/CS 抽象接口                 │
+│ hal_gpio.h          │ GPIO init/read/write/ISR + GPIO 类型定义       │
+│ hal_i2c.h           │ I2C init/write/read/write_read/device_ready   │
+│ hal_ble.h           │ BLE 生命周期/连接管理/GATT + BLE 类型定义      │
+│ hal_storage.h       │ 存储文件系统抽象: open/close/read/write/list   │
+│ hal_*_zephyr.c      │ Zephyr 平台实现 (spi/gpio/i2c/ble/storage)    │
+└─────────────────────┴──────────────────────────────────────────────┘
+
+5.3 HAL 接口定义
+
+5.3.1 hal_board.h (板级抽象)
+
+  int hal_gpio_check_ready(void);        // GPIO 端口就绪检查
+  // 注: 板级初始化已移至 DRV 层 drv_board_init()
+
+  // 引脚定义 (逻辑编号)
+  #define PIN_SPI_CS/SCLK/MOSI/MISO      // P0.14/11/12/13 (SPI3)
+  #define PIN_DRDY/LO_PLUS/LO_MINUS      // P1.00/01/02 (LH001-91 状态)
+  #define PIN_START/RESET                // P1.03/04 (LH001-91 控制)
+
+5.3.2 drv_lh00191.h (LH001-91 AFE 驱动接口, DRV 层)
+
+  int drv_afe_init(void);                // 复位 + 寄存器配置
+  int drv_afe_read_sample(int32_t *s);   // SPI 读取 24-bit + 符号扩展
+  int drv_afe_reset(void);               // 软件复位
+  int drv_afe_set_sample_rate(uint8_t r);// 设置采样率
+  int drv_afe_start_convert(void);       // START pin HIGH
+  int drv_afe_stop_convert(void);        // START pin LOW
+  uint8_t drv_afe_get_lead_status(void); // LO+/LO- GPIO
+  uint8_t drv_afe_get_drdy_pin(void);    // 返回 PIN_DRDY, SRV 无需含 hal_board.h
+
+  注: drv_lh00191.h 声明 drv_afe_* 接口, drv_lh00191.c 实现。
+      对外接口名 drv_afe_* 不暴露芯片型号, 换芯片只需替换实现文件。
+
+5.3.3 drv_ws2812.h (WS2812 RGB LED 驱动接口, DRV 层)
+
+  int drv_ws2812_init(void);             // 从设备树获取 led_strip 设备
+  void drv_ws2812_set_color(uint8_t r, uint8_t g, uint8_t b); // 设置颜色
+  int drv_ws2812_update(void);           // 通过 SPI 推送到 LED
+
+  注: 基于 Zephyr 原生 led_strip API, SPI2 生成 NRZ 时序。
+
+5.3.4 hal_spi.h
+
+  hal_status_t hal_spi_init(void);
+  hal_status_t hal_spi_transfer(const uint8_t *tx, uint8_t *rx, uint16_t len);
+  void hal_spi_cs_assert(void);      // 拉低 CS (GPIO_ACTIVE_LOW, value=1)
+  void hal_spi_cs_release(void);     // 拉高 CS (GPIO_ACTIVE_LOW, value=0)
+
+5.3.5 hal_gpio.h
+
+  hal_status_t hal_gpio_init(uint8_t pin, hal_gpio_dir_t dir, hal_gpio_pull_t pull);
+  int hal_gpio_read(uint8_t pin);
+  void hal_gpio_write(uint8_t pin, int value);
+  hal_status_t hal_gpio_register_isr(uint8_t pin, hal_gpio_edge_t edge,
+                                      hal_gpio_isr_t cb, void *user_data);
+
+5.3.6 hal_i2c.h
+
+  hal_status_t hal_i2c_init(void);
+  hal_status_t hal_i2c_write(uint8_t addr, const uint8_t *data, uint16_t len);
+  hal_status_t hal_i2c_read(uint8_t addr, uint8_t *buf, uint16_t len);
+  hal_status_t hal_i2c_write_read(uint8_t addr, const uint8_t *wr, uint16_t wr_len,
+                                   uint8_t *rd, uint16_t rd_len);
+  bool hal_i2c_device_ready(uint8_t addr);
+
+5.3.7 hal_ble.h
+
+  // 生命周期
+  hal_status_t hal_ble_init(const hal_ble_cbs_t *cbs);
+  hal_status_t hal_ble_adv_start(void);
+  hal_status_t hal_ble_adv_stop(void);
+  // 连接管理
+  bool hal_ble_is_connected(void);
+  uint16_t hal_ble_get_mtu(void);
+  hal_status_t hal_ble_disconnect(void);
+  // GATT 数据操作
+  hal_status_t hal_ble_send_ecg_data(const uint8_t *data, uint16_t len);
+  hal_status_t hal_ble_send_lead_status(uint8_t status);
+  hal_status_t hal_ble_send_response(const uint8_t *data, uint16_t len);
+  void hal_ble_set_device_status(uint8_t status);
+  uint8_t hal_ble_get_device_status(void);
+  bool hal_ble_ecg_notify_enabled(void);
+  bool hal_ble_lead_notify_enabled(void);
+
+5.3.8 hal_storage.h
+
+  hal_status_t hal_storage_init(void);
+  hal_status_t hal_storage_deinit(void);
+  int hal_storage_file_open(const char *path, int flags);
+  hal_status_t hal_storage_file_close(int fd);
+  int hal_storage_file_write(int fd, const uint8_t *data, uint16_t len);
+  int hal_storage_file_read(int fd, uint8_t *buf, uint16_t len);
+  hal_status_t hal_storage_file_seek(int fd, uint32_t offset);
+  hal_status_t hal_storage_file_delete(const char *path);
+  bool hal_storage_file_exists(const char *path);
+  int hal_storage_file_size(const char *path);
+  hal_status_t hal_storage_list(const char *path, cb, ctx);
+  uint32_t hal_storage_get_free_space(void);
+  uint32_t hal_storage_get_total_space(void);
+
+5.3.9 类型定义分布 (原 hal_types.h 已删除)
+
+  common/common.h:
+    hal_status_t:     HAL_OK(0), HAL_ERROR(-1), HAL_BUSY(-2), HAL_TIMEOUT(-3), HAL_INVALID(-4)
+
+  common/common_codec.h:
+    common_put_le16():     写入 16-bit little-endian
+    common_put_le24():     写入 24-bit little-endian
+    common_to_bcd8():      8-bit 十进制转 BCD
+    common_from_bcd8():    8-bit BCD 转十进制
+
+  hal/hal_gpio.h:
+    hal_gpio_dir_t:   HAL_GPIO_DIR_INPUT, HAL_GPIO_DIR_OUTPUT
+    hal_gpio_pull_t:  HAL_GPIO_PULL_NONE, HAL_GPIO_PULL_UP, HAL_GPIO_PULL_DOWN
+    hal_gpio_edge_t:  HAL_GPIO_EDGE_NONE/RISING/FALLING/BOTH
+    hal_gpio_isr_t:   void (*)(uint8_t pin, void *user_data)
+
+  hal/hal_ble.h:
+    hal_ble_cbs_t:    { on_connected, on_disconnected, on_mtu_updated,
+                        on_ctrl_command, on_data_notify_enabled,
+                        on_lead_notify_enabled }
+
+5.4 多线程架构
+
+5.4.1 线程定义
+
+┌──────────────┬──────────────┬────────┬────────┬──────────────────────┐
+│ 线程          │ 文件          │ 优先级  │ 栈(bytes)│ 职责                 │
+├──────────────┼──────────────┼────────┼────────┼──────────────────────┤
+│ Main         │ ent_main.c   │ 0      │ 默认   │ 系统初始化+低功耗等待  │
+│ ECG Acq      │ svc_ecg_acq  │ -5     │ 1024   │ DRDY→SPI→累积→打包   │
+│ BLE TX       │ svc_ecg_ble  │ -2     │ 2048   │ FIFO→BLE Notify 发送  │
+│ System WQ    │ Zephyr 内核  │ -1     │ 2048   │ 广播、连接参数更新     │
+│ BT RX WQ     │ BLE 协议栈   │ 优先级高│ 4096   │ BLE 接收回调处理      │
+└──────────────┴──────────────┴────────┴────────┴──────────────────────┘
+
+  注: 优先级为负数表示协作线程 (cooperative), 不会被同优先级抢占。
+      ECG Acq 最高优先级 (-5) 保证采样时序精度。
+      BT RX 栈 4096 字节，避免回调链 + LOG 导致 MPU fault。
+
+5.4.2 线程间数据流
+
+┌──────────┐  k_sem    ┌──────────────────────────┐  k_fifo   ┌──────────────┐
+│ DRDY ISR │────────→  │ ECG Acquisition Thread    │────────→ │ BLE TX Thread│
+│ (ISR ctx)│  acq_sem  │ 优先级 -5 (最高)          │ ecg_pkt_t │ 优先级 -2    │
+└──────────┘           │                           │           │              │
+                       │ 1. k_poll(sem+stop_signal)│           │ 1. k_poll    │
+                       │ 2. drv_afe_read_sample    │           │    (fifo+    │
+                       │ 3. 累积 20 个采样          │           │     stop)    │
+                       │ 4. 打包 2B seq + 20×3B    │           │ 2. 检查连接   │
+                       │ 5. k_fifo_put(pkt)        │           │ 3. notify    │
+                       └──────────────────────────┘           └──────┬───────┘
+                        │ 录制模式: 直接写 Flash                       │
+                        └→ svc_storage_write_packet()          BLE Radio → Phone
+
+5.4.3 线程控制模型 (k_poll + k_poll_signal + stop_ack_sem)
+
+  替代传统的 k_thread_suspend/resume 模式：
+  - 每个线程使用 k_poll 同时等待数据事件和停止信号
+  - 停止时通过 k_poll_signal_raise 通知线程
+  - 线程收到 stop 信号后：自行清理状态 → k_sem_give(&stop_ack_sem)
+    → k_thread_suspend(k_current_get()) 自行挂起
+  - 调用方通过 k_sem_take(&stop_ack_sem, timeout) 确认线程已安全停止
+
+  采集线程停止流程 (svc_ecg_acq_stop):
+    1. drv_afe_stop_convert()      — 先停硬件，不再产生 DRDY
+    2. k_sem_reset(&stop_ack_sem)  — 重置确认信号量
+    3. k_poll_signal_raise()       — 通知线程
+    4. k_sem_take(200ms)           — 等待线程确认
+    5. k_fifo 清空残留包           — 释放内存
+
+  采集线程 k_poll 事件:
+    events[0]: K_POLL_TYPE_SEM_AVAILABLE  → acq_sem (DRDY 中断)
+    events[1]: K_POLL_TYPE_SIGNAL         → stop_signal (停止请求)
+
+  BLE TX 线程 k_poll 事件:
+    events[0]: K_POLL_TYPE_FIFO_DATA_AVAILABLE → acq_fifo (数据包就绪)
+    events[1]: K_POLL_TYPE_SIGNAL              → tx_stop_signal (停止请求)
+
+5.4.4 数据包内存管理
+
+  预分配静态数组 (避免动态内存分配):
+    pkt_pool[8] — 8 个 ecg_pkt_t (72 bytes each, 4-byte aligned)
+    pkt_used[8] — 使用标记 (0=空闲, 1=已分配)
+
+  线程安全保护:
+    pkt_alloc() 和 pkt_free() 使用 irq_lock()/irq_unlock() 保护，
+    防止采集线程 (-5) 和 BLE TX 线程 (-2) 并发访问导致竞态。
+
+  ecg_pkt_t 结构:
+    typedef struct {
+        void    *fifo_reserved;    // k_fifo 要求的第一个字段
+        uint8_t  data[64];         // 完整数据包 (62 bytes 实际使用)
+        uint8_t  data_len;         // 有效数据长度
+        uint8_t  _pad[3];          // 填充至 4 字节对齐 (总 72 bytes)
+    } ecg_pkt_t;
+
+5.5 应用状态机
+
+┌─────────────┐  Connected   ┌──────────────┐  START  ┌──────────────┐
+│    IDLE     │────────────→│   CONNECTED  │────────→│   SAMPLING   │
+│  (广播中)   │              │  (等待命令)   │         │  (采集中)    │
+└──────┬──────┘              └──┬───────┬───┘         └──────┬───────┘
+       │▲                      │▲      │▲                    ││
+       ││ Disconnected         ││      ││ RECORD_START       ││ STOP
+       │└──────────────────────┘│      │└────────────────────┘│
+       │                        │      └──→┌──────────────┐   │
+       │                        │          │   RECORDING  │   │
+       │                        │          │  (Flash 存储) │   │
+       │                        │          └──────┬───────┘   │
+       │                        │                 ││RECORD_STOP│
+       └────────────────────────┴─────────────────┘└──────────┘
+
+  状态转换与动作:
+    IDLE → CONNECTED:
+      on_connected() → 设置 device_status=0x00
+
+    CONNECTED → SAMPLING:
+      on_ctrl_command(ECG_CMD_START) →
+        设置 device_status=0x01
+        svc_ecg_acq_start() → drv_afe_start_convert() + k_thread_resume
+        svc_ecg_ble_start() → k_thread_resume
+
+    SAMPLING → CONNECTED:
+      on_ctrl_command(ECG_CMD_STOP) →
+        svc_ecg_acq_stop() → drv_afe_stop_convert() + stop_ack_sem 确认
+        svc_ecg_ble_stop() → k_poll_signal
+        设置 device_status=0x00
+
+    CONNECTED → RECORDING:
+      on_ctrl_command(ECG_CMD_RECORD_START) →
+        svc_storage_start_recording() → 创建文件, 写文件头
+        svc_ecg_acq_start() → 采集线程启动
+        设置 device_status=0x02
+
+    RECORDING → CONNECTED:
+      on_ctrl_command(ECG_CMD_RECORD_STOP) →
+        svc_storage_stop_recording() → 回写样本数, 关闭文件
+        svc_ecg_acq_stop() → 采集线程安全停止
+
+    * → IDLE:
+      on_disconnected() → 停止所有服务 → 重新开始广播
+
+5.6 系统启动流程 (链式初始化)
+
+  main()                                            [ENT 层 - ent_main.c]
+  │
+  ├── app_init()                                    [APP 层]
+  │   │
+  │   ├── srv_init()                                [SRV 层]
+  │   │   │
+  │   │   ├── drv_init()                            [DRV 层]
+  │   │   │   │
+  │   │   │   └── drv_board_init()                  板级初始化
+  │   │   │       ├── hal_gpio_check_ready()        GPIO 端口就绪检查
+  │   │   │       ├── hal_spi_init()                SPI3 总线初始化 (2MHz, Mode 0)
+  │   │   │       ├── hal_gpio_init(PIN_RESET/START, OUT)  LH001-91 控制引脚
+  │   │   │       ├── hal_gpio_init(PIN_DRDY/LO+/LO-, IN)  LH001-91 状态引脚
+  │   │   │       ├── drv_afe_init()                LH001-91 硬件复位 + 寄存器配置
+  │   │   │       ├── hal_i2c_init()                I2C1 总线初始化 (400kHz)
+  │   │   │       ├── i2c_lis2dh12_test()           LIS2DH12 WHO_AM_I 自检
+  │   │   │       └── drv_ws2812_init()             WS2812 RGB LED 初始化
+  │   │   │
+  │   │   ├── svc_ecg_ble_init(&ble_cbs)            BLE 协议栈 + TX 线程
+  │   │   │   ├── drv_ble_init(cbs)                 封装 hal_ble_init(cbs)
+  │   │   │   │   └── hal_ble_init()                bt_enable + GATT 回调
+  │   │   │   └── k_thread_create → suspend         BLE TX 线程 (初始挂起)
+  │   │   │
+  │   │   ├── svc_ecg_acq_init()                    采集服务
+  │   │   │   ├── k_sem_init + k_fifo_init          同步原语
+  │   │   │   ├── drv_gpio_register_isr(PIN_DRDY)   DRDY 中断注册
+  │   │   │   │   └── hal_gpio_register_isr()       HAL 层中断注册
+  │   │   │   └── k_thread_create → suspend         采集线程 (初始挂起)
+  │   │   │
+  │   │   └── svc_storage_init()                    存储服务
+  │   │       ├── drv_storage_init()                封装 hal_storage_init()
+  │   │       │   └── hal_storage_init()            LittleFS 挂载 W25Q32
+  │   │       └── storage_self_test()               读写自检
+  │   │
+  │   └── app_ecg_monitor_init()                    [APP 层内部]
+  │
+  ├── app_start()                                   [APP 层]
+  │   └── srv_ble_start_advertising()               [SRV 层]
+  │       └── svc_ecg_ble_start_advertising()
+  │           └── drv_ble_adv_start()               [DRV 层]
+  │               └── hal_ble_adv_start()           [HAL 层]
+  │
+  └── while(1) { k_sleep(K_FOREVER); }             主循环低功耗等待
+
+  注: 链式初始化保证严格单向依赖:
+    ENT→APP→SRV→DRV→HAL
+    每层只调用下一层的接口，不跨层调用。
+
+5.7 采样与传输时序 (250Hz 示例)
+
+时间轴:  0ms   4ms   8ms   12ms  16ms  20ms  ...  80ms
+DRDY:    ┌─┐  ┌─┐  ┌─┐  ┌─┐  ┌─┐  ┌─┐       ┌─┐
+         └─┘  └─┘  └─┘  └─┘  └─┘  └─┘       └─┘
+         ↓    ↓    ↓    ↓    ↓    ↓    ...    ↓
+Acq:    [R1] [R2] [R3] [R4] [R5] [R6] ...  [R20] → 打包62B → k_fifo_put
+                                                          ↓
+BLE TX:                                           k_fifo_get → notify
+                                                          ↓
+Radio:                                           ─── 62 bytes ──→ Phone
+
+  250Hz: 每 4ms 一个 DRDY, 累积 20 个 = 80ms 打一包
+  500Hz: 每 2ms 一个 DRDY, 累积 20 个 = 40ms 打一包
+
+5.8 Flash 存储录制
+
+  5.8.1 W25Q32 规格
+
+    ┌──────────────┬──────────────────────────────────────────────────────┐
+    │ 参数          │ 值                                                   │
+    ├──────────────┼──────────────────────────────────────────────────────┤
+    │ 型号          │ W25Q32JVSSIQ                                        │
+    │ 容量          │ 4MB (32Mbit)                                        │
+    │ 接口          │ 标准 SPI (Mode 0/3)                                 │
+    │ 时钟频率      │ 最高 133MHz (配置使用 8MHz)                         │
+    │ 扇区大小      │ 4KB                                                 │
+    │ 页大小        │ 256 bytes                                           │
+    │ 编程时间      │ 0.5ms (typical)                                     │
+    │ 擦除时间      │ 45ms (64KB block)                                   │
+    │ 待机电流      │ 1µA                                                 │
+    │ 读取电流      │ 5mA @ 8MHz                                          │
+    └──────────────┴──────────────────────────────────────────────────────┘
+
+  5.8.2 LittleFS 配置
+
+    ┌──────────────┬──────────┬──────────────────────────────────────────┐
+    │ 配置项        │ 值       │ 说明                                      │
+    ├──────────────┼──────────┼──────────────────────────────────────────┤
+    │ 挂载点        │ /lfs     │ 文件系统根目录                            │
+    │ Flash 分区    │ storage- │ fixed-partitions 定义的分区标签           │
+    │              │ external │                                           │
+    │ 读取缓冲区    │ 256B     │ 用于读取缓存                              │
+    │ 写入缓冲区    │ 256B     │ 用于写入缓存                              │
+    │ 最大文件数    │ 8        │ 同时打开的文件数量                        │
+    └──────────────┴──────────┴──────────────────────────────────────────┘
+
+  5.8.3 文件格式
+
+    文件命名: ECG_YYYYMMDD_HHMMSS.bin
+    文件头布局 (__packed, 共 17 bytes):
+      [0-1]   magic         = 0xEC47 (uint16_t)
+      [2-3]   version       = 0x0001 (uint16_t)
+      [4]     sample_rate   (uint8_t)
+      [5-10]  time_bcd[6]   (YY MM DD HH MM SS)
+      [11-14] total_samples (uint32_t, little-endian)
+      [15-16] reserved      (uint16_t)
+
+    数据体: N × 62 bytes (每包 2B seq + 20×3B samples)
+
+  5.8.4 存储容量估算
+
+    ┌──────────────────┬──────────────┬────────────────────────────────┐
+    │ 采样率            │ 每分钟数据量  │ 4MB 可存储时长                  │
+    ├──────────────────┼──────────────┼────────────────────────────────┤
+    │ 250 Hz            │ ~47 KB       │ ~85 分钟                        │
+    │ 500 Hz            │ ~94 KB       │ ~42 分钟                        │
+    └──────────────────┴──────────────┴────────────────────────────────┘
+
+    计算公式:
+      每包字节数 = 2 (seq) + 20 × 3 (samples) = 62 bytes
+      每秒包数 = 采样率 / 20
+      每分钟字节数 = 每秒包数 × 62 × 60
+
+  5.8.5 录制流程
+
+    1. SET_TIME 命令同步时间
+    2. RECORD_START → 创建文件 + 写文件头 + 启动采集
+    3. 采集线程中: svc_storage_is_recording() 为 true 时
+       直接写 Flash 而非 k_fifo_put
+    4. RECORD_STOP → seek 到 offset 11 回写 total_samples + 关闭文件
+
+  5.8.6 产品板替换指南
+
+    替换 W25Q32 (开发板, 4MB) → MKDV1GCL-ABA (产品板, 128MB SPI NAND):
+
+    ┌─────────────┬────────────────┬──────────────────────────────────────┐
+    │ 层级         │ 操作            │ 说明                                 │
+    ├─────────────┼────────────────┼──────────────────────────────────────┤
+    │ overlay      │ 修改 SPI0 引脚 │ 改为产品板连线                        │
+    │             │ 修改节点       │ w25q32 → mkdv1gcl_aba                 │
+    │             │ 修改 jedec-id  │ 改为 NAND Flash ID                    │
+    ├─────────────┼────────────────┼──────────────────────────────────────┤
+    │ HAL 层       │ 新建实现       │ hal_storage_spinand.c                │
+    │ (05_hal/)      │               │ - SPI NAND 协议, 内置 ECC, 坏块管理   │
+    ├─────────────┼────────────────┼──────────────────────────────────────┤
+    │ DRV 层       │ 无需修改       │ drv_storage 只封装 hal_storage 接口   │
+    ├─────────────┼────────────────┼──────────────────────────────────────┤
+    │ SRV 层       │ 无需修改       │ svc_storage 只调 drv_storage 接口    │
+    ├─────────────┼────────────────┼──────────────────────────────────────┤
+    │ APP/ENT 层   │ 无需修改       │ 不涉及存储实现细节                    │
+    └─────────────┴────────────────┴──────────────────────────────────────┘
+
+    注: W25Q32 走 SPI NOR (LittleFS), MKDV1GCL 走 SD NAND (FAT32, disk_access)。
+        切换硬件只需修改 overlay/prj.conf 和 HAL 实现，DRV/SRV/APP/ENT 层不变。
+
+================================================================================
+5.9 FOTA 空中固件升级 (MCUBoot + MCUmgr SMP)
+================================================================================
+
+  5.9.1 架构概述
+
+    FOTA (Firmware Over-The-Air) 通过 BLE 实现 nRF52840 固件无线升级。
+
+    ┌─────────────┐  BLE (SMP GATT)  ┌──────────────┐  SMP Transport  ┌──────────┐
+    │ 手机 App     │───────────────→│ MCUmgr SMP   │──────────────→│ MCUBoot  │
+    │ nRF Device  │  上传固件 bin    │ (App 中)      │  写入 slot1   │ (Boot)   │
+    │ Manager     │                 │              │               │ swap-move│
+    └─────────────┘                 └──────────────┘               └──────────┘
+
+    关键组件:
+      MCUBoot:    安全引导加载程序，负责固件验证、slot 交换、回滚保护
+      MCUmgr:     设备管理协议，SMP (Simple Management Protocol) over BLE
+      SMP BT:     BLE 传输层，自动注册 SMP GATT 服务并广播 SMP UUID
+
+  5.9.2 MCUBoot 模式: Swap-using-move
+
+    采用 Nordic 官方推荐的 swap-using-move 模式 (与 l9_e5 示例一致):
+
+    ┌──────────────────────────────────────────────────────────────────┐
+    │ OTA 升级流程:                                                    │
+    │                                                                  │
+    │ 1. 手机上传新固件 → 写入 Slot 1 (secondary)                      │
+    │ 2. 重启 → MCUBoot 检测到 Slot 1 有有效镜像                       │
+    │ 3. MCUBoot 执行 swap-move: Slot0 ↔ Slot1 内容交换               │
+    │ 4. 跳转到 Slot 0 运行新固件                                      │
+    │ 5. NCS 自动确认镜像 (CONFIG_NCS_SAMPLE_MCUMGR_BT_OTA_DFU)       │
+    │ 6. 后续重启: swap_type=none，从 Slot 0 正常启动                  │
+    │                                                                  │
+    │ 若新固件异常:                                                    │
+    │  - NCS 自动确认失败 → MCUBoot 自动 swap 回旧固件                 │
+    └──────────────────────────────────────────────────────────────────┘
+
+    关键设计决策:
+      - 使用 swap-move 而非 Direct XIP: 更简单可靠，NCS 自动处理镜像确认
+      - 无需 app 层调用 boot_set_confirmed(): NCS 自动完成
+      - 两个 slot 大小必须相等: 确保 swap 操作正确
+
+  5.9.3 配置文件
+
+    sysbuild.conf (项目根目录):
+      SB_CONFIG_BOOTLOADER_MCUBOOT=y        # 启用 MCUBoot (默认 swap-move 模式)
+
+    sysbuild/mcuboot/prj.conf (MCUBoot 编译配置):
+      CONFIG_BOOTLOADER_MCUBOOT=n           # 避免递归 Kconfig 警告
+      CONFIG_LOG=y                          # RTT 调试日志
+      CONFIG_LOG_DEFAULT_LEVEL=1
+      CONFIG_MCUBOOT_LOG_LEVEL_INF=y
+      CONFIG_LOG_BACKEND_RTT=y
+      CONFIG_CBPRINTF_NANO=y                # 代码体积优化
+      CONFIG_PICOLIBC=y                     # 使用 picolibc 减小体积
+
+    prj.conf (应用配置 - FOTA 相关):
+      CONFIG_BOOTLOADER_MCUBOOT=y
+      CONFIG_NCS_SAMPLE_MCUMGR_BT_OTA_DFU=y # 一键启用全部 OTA 依赖:
+                                             #   MCUmgr, SMP BT, IMG Manager,
+                                             #   Stream Flash, ZCBOR, speedup
+      CONFIG_MCUMGR_GRP_IMG_NRF=y           # NCS 扩展镜像管理
+
+    VERSION (固件版本号):
+      VERSION_MAJOR = 1
+      VERSION_MINOR = 1
+      PATCHLEVEL = 0
+      VERSION_TWEAK = 0
+      EXTRAVERSION =
+      注: Zephyr 5 字段格式，OTA 前需递增 VERSION_MINOR 以区分新旧固件
+
+  5.9.4 分区布局 (pm_static.yml)
+
+    Swap-move 模式要求 Slot 0 和 Slot 1 大小完全相等。
+
+    nRF52840 内部 Flash: 1MB (0x000000 - 0x100000)
+    ┌──────────────────────┬────────────┬────────────────────────────────────┐
+    │ 分区                  │ 地址范围    │ 大小    │ 说明                      │
+    ├──────────────────────┼────────────┼─────────┼──────────────────────────┤
+    │ mcuboot              │ 0x000000   │ 56KB    │ 引导加载程序              │
+    │                      │ ~ 0x00E000 │ (0xE000)│ (含 RTT 调试日志)         │
+    ├──────────────────────┼────────────┼─────────┼──────────────────────────┤
+    │ mcuboot_primary      │ 0x00E000   │ 468KB   │ Slot 0 (动态分区)         │
+    │   mcuboot_pad (0x200)│            │ (0x75000)│ = pad + app              │
+    │   + app              │            │         │ 当前运行固件              │
+    ├──────────────────────┼────────────┼─────────┼──────────────────────────┤
+    │ mcuboot_secondary    │ 0x083000   │ 468KB   │ Slot 1 (与 Slot 0 等大)   │
+    │   secondary_pad(0x200)│           │ (0x75000)│ OTA 上传目标             │
+    │   + secondary_app    │            │         │                          │
+    ├──────────────────────┼────────────┼─────────┼──────────────────────────┤
+    │ littlefs_storage     │ 0x0F8000   │ 32KB    │ LittleFS 文件系统         │
+    │                      │ ~ 0x100000 │ (0x8000)│                          │
+    └──────────────────────┴────────────┴─────────┴──────────────────────────┘
+
+    pm_static.yml 关键规则:
+      1. mcuboot_pad 不能静态定义 — 必须留为动态 gap，使 mcuboot_primary
+         正确 span (mcuboot_pad + app)
+      2. mcuboot_secondary 需要 span 指令 — 包含 secondary_pad + secondary_app
+      3. 恰好一个 gap — Partition Manager 要求静态分区恰好留一个空隙给动态分区
+      4. Slot 大小相等 — swap-move 模式的硬性要求
+
+  5.9.5 BLE 广播数据 (SMP UUID)
+
+    SMP 服务 UUID 必须包含在广播数据中，nRF Device Manager 才能发现 SMP 服务。
+    两个 128-bit UUID (SMP + ECG) 加上设备名超过 BLE 31 字节广播数据限制。
+
+    解决方案: SMP UUID 放入 ad[] (Advertising Data), ECG UUID + 名称放入 sd[]
+    (Scan Response Data):
+
+    ad[] (广播数据):
+      - BT_DATA_FLAGS: (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)
+      - BT_DATA_UUID128_ALL: SMP_BT_SVC_UUID_VAL  (条件编译)
+
+    sd[] (扫描响应数据):
+      - BT_DATA_NAME_COMPLETE: "ECG_Monitor"
+      - BT_DATA_UUID128_ALL: ECG_SERVICE_UUID
+
+    注: SMP GATT 服务由 CONFIG_MCUMGR_TRANSPORT_BT=y 自动注册，
+        无需手动定义 GATT service。
+
+  5.9.6 OTA 测试流程
+
+    前置条件:
+      - Android 11+ 手机 (鸿蒙系统不兼容，OTA 会卡在 "validating")
+      - nRF Device Manager App
+      - RTT 日志查看器 (可选，用于观察升级过程)
+
+    编译与烧录:
+      1. west build -b nrf52840wtkj_nrf52840 -p    # Pristine build
+      2. west flash                                  # 烧录 MCUBoot + Slot 0
+
+    OTA 升级步骤:
+      1. 修改 VERSION 文件递增版本号 (如 VERSION_MINOR: 1 → 2)
+      2. west build -b nrf52840wtkj_nrf52840        # 重新编译 (非 pristine)
+      3. 生成 OTA 固件包: build/dfu_application.zip  # 使用此文件上传
+         注意: 不要使用 build/deom_ble/zephyr/ 下的 bin 文件
+      4. 手机 nRF Device Manager 扫描连接 "ECG_Monitor"
+      5. 进入 DFU → 选择 dfu_application.zip → 上传
+      6. 设备自动重启，MCUBoot 执行 swap-move
+      7. RTT 日志确认:
+         "Secondary image: magic=good, swap_type=perm"
+         "Starting swap using move algorithm."
+         新固件版本号正确显示
+      8. 再次重启确认: "Swap type: none" (镜像已确认)
+
+    注意事项:
+      - 分区变化后必须 pristine build (-p 标志)
+      - 生产环境需替换默认签名密钥 (当前使用 debug key)
+      - dfu_application.zip 包含正确的 slot 1 二进制，必须使用此文件
+      - OTA 过程中不要断开 BLE 连接
+
+================================================================================
+6 系统关键配置 (prj.conf)
+================================================================================
+
+# === NCS 默认配置 ===
+CONFIG_NCS_SAMPLES_DEFAULTS=y
+
+# === BLE 核心配置 ===
+CONFIG_BT=y
+CONFIG_BT_PERIPHERAL=y
+CONFIG_BT_DEVICE_NAME="ECG_Monitor"
+CONFIG_BT_MAX_CONN=1
+
+# === BLE 连接参数 ===
+CONFIG_BT_PERIPHERAL_PREF_MIN_INT=16      # 20ms
+CONFIG_BT_PERIPHERAL_PREF_MAX_INT=100     # 125ms
+CONFIG_BT_PERIPHERAL_PREF_LATENCY=0       # 不跳过
+CONFIG_BT_PERIPHERAL_PREF_TIMEOUT=400     # 4s
+
+# === SPI & GPIO & I2C ===
+CONFIG_SPI=y
+CONFIG_SPI_NRFX=y
+CONFIG_GPIO=y
+CONFIG_I2C=y
+
+# === WS2812 RGB LED ===
+CONFIG_LED_STRIP=y
+
+# === 多线程 ===
+CONFIG_MULTITHREADING=y
+CONFIG_NUM_COOP_PRIORITIES=16
+CONFIG_NUM_PREEMPT_PRIORITIES=16
+
+# === 日志 ===
+CONFIG_LOG=y
+CONFIG_LOG_MODE_DEFERRED=y               # DEFERRED 模式 (OTA 稳定性)
+CONFIG_LOG_BACKEND_RTT=y
+CONFIG_LOG_BACKEND_RTT_MODE_BLOCK=y
+CONFIG_LOG_BACKEND_UART=n
+CONFIG_LOG_DEFAULT_LEVEL=3
+
+# === 系统 ===
+CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2048
+CONFIG_THREAD_NAME=y
+CONFIG_ASSERT=y
+CONFIG_STACK_CANARIES=y
+
+# === 外部 Flash & LittleFS ===
+CONFIG_FLASH=y
+CONFIG_FLASH_MAP=y
+CONFIG_SPI_NOR=y
+CONFIG_FILE_SYSTEM=y
+CONFIG_FILE_SYSTEM_LITTLEFS=y
+
+# === FOTA over BLE (MCUboot + MCUmgr SMP) ===
+CONFIG_BOOTLOADER_MCUBOOT=y
+CONFIG_NCS_SAMPLE_MCUMGR_BT_OTA_DFU=y    # 一键启用全部 OTA 依赖
+CONFIG_MCUMGR_GRP_IMG_NRF=y              # NCS 扩展镜像管理
+
+================================================================================
+7 设备树 overlay (nrf52840wtkj_nrf52840.overlay)
+================================================================================
+
+/* 禁用冲突外设 */
+&i2c0  { status = "disabled"; };   // 实例0 被 SPI0 占用
+&spi1  { status = "disabled"; };   // 实例1 被 I2C1 占用
+&uart1 { status = "disabled"; };   // 未使用
+&qspi  { status = "disabled"; };   // 释放引脚给 SPI0/SPI2
+
+/* SPI3 - LH001-91 ECG AFE (实例 3, 独立) */
+&pinctrl {
+    spi3_default: spi3_default {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 11)>,
+                    <NRF_PSEL(SPIM_MOSI, 0, 12)>,
+                    <NRF_PSEL(SPIM_MISO, 0, 13)>;
+        };
+    };
+};
+&spi3 {
+    status = "okay";
+    cs-gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+    lh0091: lh0091@0 {
+        compatible = "custom,lh0091";
+        spi-max-frequency = <2000000>;
+    };
+};
+
+/* I2C1 - LIS2DH12 / 电源管理芯片 (实例 1) */
+&pinctrl {
+    i2c1_default: i2c1_default {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 28)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 29)>;
+        };
+    };
+    i2c1_sleep: i2c1_sleep {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 28)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 29)>;
+            low-power-enable;
+        };
+    };
+};
+&i2c1 {
+    status = "okay";
+    clock-frequency = <I2C_BITRATE_FAST>;   // 400kHz
+    lis2dh12: lis2dh12@18 {
+        compatible = "st,lis2dh12";
+        reg = <0x18>;
+        irq-gpios = <&gpio0 30 (GPIO_ACTIVE_HIGH)>;
+    };
+};
+
+/* SPI0 - W25Q32 外部 Flash (实例 0) */
+&spi0 {
+    status = "okay";
+    cs-gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
+    w25q32_spi0: w25q32@0 {
+        compatible = "jedec,spi-nor";
+        spi-max-frequency = <8000000>;
+        jedec-id = [ef 40 16];
+        size = <0x400000>;           // 4MB
+        partitions { ... };         // LittleFS 分区
+    };
+};
+
+/* SPI2 - WS2812 RGB LED (实例 2, P0.17 MOSI) */
+&pinctrl {
+    spi2_default: spi2_default {
+        group1 {
+            psels = <NRF_PSEL(SPIM_SCK, 0, 22)>,
+                    <NRF_PSEL(SPIM_MOSI, 0, 17)>;
+        };
+    };
+};
+&spi2 {
+    status = "okay";
+    ws2812: ws2812@0 {
+        compatible = "worldsemi,ws2812-spi";
+        spi-max-frequency = <4000000>;
+        chain-length = <1>;
+        color-mapping = <2 1 3>;           /* GRB */
+        spi-one-frame = <0xF0>;
+        spi-zero-frame = <0xC0>;
+    };
+};
+
+================================================================================
+8 关键实现细节
+================================================================================
+
+8.1 SPI CS 控制 (GPIO_ACTIVE_LOW 语义)
+
+  设备树中 CS 定义为 GPIO_ACTIVE_LOW:
+    cs-gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+
+  gpio_pin_set_dt() 的 value 参数是逻辑电平:
+    value=1 → "active" → 物理 LOW → CS 选中
+    value=0 → "inactive" → 物理 HIGH → CS 释放
+
+  因此:
+    hal_spi_cs_assert()  → gpio_pin_set_dt(cs, 1) → 物理LOW → 选中
+    hal_spi_cs_release() → gpio_pin_set_dt(cs, 0) → 物理HIGH → 释放
+    初始化 → GPIO_OUTPUT_INACTIVE → 物理HIGH → 默认未选中
+
+8.2 BLE 连接句柄线程安全
+
+  current_conn 在 BLE host 线程和 BLE TX 线程之间共享:
+  - disconnected(): 先设 current_conn=NULL, 再 bt_conn_unref()
+  - send 函数: 本地拷贝指针 → bt_conn_ref() → 操作 → bt_conn_unref()
+  防止发送期间连接被释放导致 dangling pointer。
+
+8.3 BLE 回调注册 (static 生命周期)
+
+  drv_ble_init() 中使用 static 变量保存 HAL 回调:
+    static hal_ble_cbs_t hal_cbs;
+    hal_cbs.on_connected = internal_on_connected;
+    ...
+    hal_ble_init(&hal_cbs);
+
+  原因: hal_ble_init 将 cbs 指针存储为 static app_cbs。
+  如果 hal_cbs 是栈变量，函数返回后指针悬空导致 Hard Fault。
+  DRV 层负责将 SRV 层回调映射为 HAL 层回调。
+
+8.4 24-bit 采样值符号扩展
+
+  LH001-91 输出 24-bit 有符号数据，扩展为 32-bit:
+    uint32_t raw = (rx[0] << 16) | (rx[1] << 8) | rx[2];
+    int32_t sample = (int32_t)raw;
+    if (sample & 0x800000) sample |= 0xFF000000;
+
+8.5 ECG AFE 驱动接口 (drv_lh00191.h)
+
+  drv_afe_init()              — 硬件复位 (RESET pin toggle)
+  drv_afe_read_sample()       — SPI 读取 3 bytes + 符号扩展
+  drv_afe_start_convert()     — START pin HIGH
+  drv_afe_stop_convert()      — START pin LOW
+  drv_afe_set_sample_rate()   — TODO: 待数据手册确认寄存器配置
+  drv_afe_reset()             — 软件复位
+  drv_afe_get_lead_status()   — 读取 LO+/LO- GPIO
+  drv_afe_get_drdy_pin()      — 返回 PIN_DRDY (SRV 无需含 hal_board.h)
+
+  注: drv_lh00191.h 声明 drv_afe_* 接口，drv_lh00191.c 实现。
+      对外接口名不暴露芯片型号，换芯片只需替换实现文件。
+      寄存器配置命令需根据 LH001-91 数据手册填写。
+
+8.6 WS2812 RGB LED 驱动 (drv_ws2812.h)
+
+  基于 Zephyr 原生 led_strip API，通过 SPI2 (P0.17) 生成 NRZ 时序。
+  SPI 频率 4MHz, spi-one-frame=0xF0, spi-zero-frame=0xC0。
+  drv_ws2812.c 直接调用 Zephyr led_strip API (非跨层，Zephyr 驱动即 HAL)。
+
+8.7 I2C HAL 层
+
+  hal_i2c.h 定义通用 I2C 接口，hal_i2c_zephyr.c 基于 Zephyr I2C API 实现。
+  上层通过 hal_i2c_write_read(addr, ...) 即可完成寄存器读取。
+  当前通过 LIS2DH12 WHO_AM_I 自检验证 I2C 通路正常。
+
+8.8 存储服务
+
+  svc_storage.c 通过 drv_storage 接口实现录制、文件管理功能。
+  SRV 层调用 drv_storage_* (DRV 层)，DRV 层封装 hal_storage_* (HAL 层)。
+  文件头使用 __packed 结构体，偏移量精确定义:
+    total_samples 在 offset 11 (非 10)
+
+  自检机制: 启动时写入 6 字节 → 读回验证 → 删除测试文件。
+
+================================================================================
+9 低功耗策略
+================================================================================
+
+9.1 功耗模式
+
+┌──────────────┬─────────────────────────────┬──────────┐
+│ 工作场景      │ 功耗策略                     │ 典型电流  │
+├──────────────┼─────────────────────────────┼──────────┤
+│ 空闲待机      │ System ON + 协议栈挂起        │ ~10µA    │
+│ 广播状态      │ 广播间隔 100~200ms           │ ~100µA   │
+│ 连接未采集    │ 连接间隔 125ms, Slave Lat=0  │ ~500µA   │
+│ 采集 + 传输   │ 连接间隔 20ms + Notify       │ ~8-12mA  │
+│ 采集 + 录制   │ SPI3 + SPI0 并行写入         │ ~10-15mA │
+└──────────────┴─────────────────────────────┴──────────┘
+
+9.2 低功耗优化 (产品化阶段)
+
+  当前 prj.conf 中电源管理已预留但未启用:
+    # CONFIG_PM=y          ← 产品化阶段启用
+    # CONFIG_PM_DEVICE=y   ← 产品化阶段启用
+
+  优化方向:
+    - 启用 CONFIG_PM 后主循环 k_sleep(K_FOREVER) 自动进入低功耗
+    - 采集间隙利用 nRF52840 DCDC 转换器降低功耗
+    - 广播阶段适当增大广播间隔 (500ms~1s)
+
+9.3 续航估算
+
+  300mAh 电池连续采集传输: 约 25~35 小时
+  间歇采集模式 (每日工作 8 小时): 约 3~4 天
+
+================================================================================
+10 开发里程碑
+================================================================================
+
+┌────────┬───────────────────────────────────────────────┬────────┐
+│ 阶段    │ 任务内容                                       │ 状态    │
+├────────┼───────────────────────────────────────────────┼────────┤
+│ P1     │ 四层架构搭建、HAL 接口定义、驱动层实现            │ ✓ 完成  │
+│ P2     │ BLE GATT 服务开发, 手机可连接控制                │ ✓ 完成  │
+│ P3     │ 多线程数据流: DRDY→采集线程→BLE TX 线程→Notify  │ ✓ 完成  │
+│ P4     │ I2C 总线 (LIS2DH12 自检) + 外部 Flash 存储      │ ✓ 完成  │
+│ P5     │ 架构层间耦合解除 (hal_board.h / hal_ecg_afe.h)  │ ✓ 完成  │
+│ P5.5   │ 六层架构重构 (Common/ENT/APP/SRV/DRV/HAL)       │ ✓ 完成  │
+│ P5.6   │ AFE 驱动简化 (删除 hal_ecg_afe + drv_ecg_afe)   │ ✓ 完成  │
+│ P5.7   │ WS2812 RGB LED 驱动 (SPI2, P0.17)              │ ✓ 完成  │
+│ P5.8   │ FOTA 空中固件升级 (MCUBoot swap-move + MCUmgr)  │ ✓ 完成  │
+│ P6     │ LH001-91 寄存器配置 (需数据手册)                 │ 待定    │
+│ P7     │ 硬件联调: SPI 回环、DRDY 中断、端到端验证         │ 待定    │
+│ P8     │ 导联脱落检测、异常状态处理                        │ 待定    │
+│ P9     │ 低功耗优化、续航测试                             │ 待定    │
+│ P10    │ 稳定性测试、量产参数固化                          │ 待定    │
+└────────┴───────────────────────────────────────────────┴────────┘
+
+================================================================================
+11 调试工具
+================================================================================
+
+  - nRF Connect for Mobile: BLE 扫描、连接、GATT 数据查看
+  - nRF Device Manager: OTA 固件升级 (需 Android 11+)
+  - nRF Connect for VS Code: 编译、下载、RTT 日志查看
+  - SEGGER RTT Viewer: 实时日志输出 (CONFIG_LOG_BACKEND_RTT)
+  - 逻辑分析仪: SPI 时序验证、DRDY 中断信号测量
+  - nRF Sniffer for Bluetooth LE: BLE 空中抓包分析
+
+================================================================================
+12 常见问题与解决
+================================================================================
+
+  Q: 编译报 SPI_SCK undefined
+  A: overlay 中使用 NRF_PSEL(SPIM_SCK, ...) 而非 NRF_PSEL(SPI_SCK, ...)
+     nRF52840 使用 SPIM (SPI Master with EasyDMA) 外设
+
+  Q: 蓝牙连接后很快断开 (reason 0x08)
+  A: Supervision timeout 过短导致。确保 APP_CONN_TIMEOUT=400 (4秒)
+     并在 connected() 回调中主动发起 bt_conn_le_param_update()
+
+  Q: iOS 设备连接参数更新失败
+  A: iOS 要求连接建立后至少等待 500ms 再发起参数更新
+     已通过 k_work_delayable 延迟 500ms 解决
+
+  Q: BLE 连接成功但立即断开 / Hard Fault
+  A: 检查 hal_ble_cbs_t 是否为 static 变量。栈变量在函数返回后
+     指针悬空，BLE 协议栈回调时访问无效地址导致 Hard Fault。
+     修复: static hal_ble_cbs_t ble_cbs; 逐字段赋值。
+
+  Q: BT_RX WQ MPU fault (0x20007bb8)
+  A: CONFIG_BT_RX_STACK_SIZE 过小，BLE 回调链 + LOG 超出栈空间。
+     修复: CONFIG_BT_RX_STACK_SIZE=4096
+
+  Q: SPI 读取数据全 0xFF
+  A: 检查 CS 控制逻辑。GPIO_ACTIVE_LOW 下:
+     assert=value(1)=物理LOW, release=value(0)=物理HIGH
+     初始化用 GPIO_OUTPUT_INACTIVE 确保默认释放
+
+  Q: W25Q32 JEDEC ID 读到 00 00 00
+  A: SPI2 启用后干扰 SPI0 (引脚相邻 P0.22-25 靠近 P0.19-21)。
+     修复: 保持 SPI2 disabled 直到需要 LSM6DS3TR-C。
+
+  Q: I2C 总线 BUILD_ASSERT 编译失败
+  A: nRF52840 SPI0 和 I2C0 共享实例 0，不能同时启用。
+     解决: 使用 I2C1 (实例 1) 替代 I2C0。
+
+  Q: 采集线程停止时 CS 保持拉低
+  A: k_thread_suspend() 不等待线程处理完信号，会立即冻结。
+     修复: 线程收到 stop_signal 后自行 k_sem_give + k_thread_suspend。
+
+  Q: ECG 数据噪声过大
+  A: 优化硬件接地 (AGND 与 GND 单点共地), 降低 SPI 时钟频率
+     确认 LH001-91 PGA 增益配置正确
+
+  Q: LittleFS 挂载失败
+  A: NCS v3.2.4 分区管理器要求使用 FIXED_PARTITION_ID() 宏获取分区 ID。
+     不可传字符串 "storage-external"，也不可用 DT 节点名。
+     正确方式:
+       代码: #define STORAGE_PARTITION_ID FIXED_PARTITION_ID(external_flash)
+     注意: FIXED_PARTITION_ID() 的参数是 PM 中的分区名 "external_flash"，
+     不是 overlay 中的节点标签 "storage_partition_external"。
+
+  Q: LittleFS 报告容量只有 16KB (实际 4MB)
+  A: fs_statvfs().f_bsize 在 LittleFS 中返回 read_size (默认 16B)，不是实际擦除块大小。
+     必须用 f_blocks × 实际擦除块大小 (W25Q32 = 4096B) 计算容量。
+     不能直接用 f_blocks × f_bsize。
+
+  Q: W25Q32 + FAT (FatFs) 编译报错 PM_FOREACH_AFFILIATED_TO_disk
+  A: NCS v3.2.4 的 flashdisk.c 驱动与分区管理器集成存在兼容性问题。
+     结论: W25Q32 (SPI NOR) 使用 LittleFS；
+            MKDV1GCL (SD NAND) 使用 FAT32 (走 SD 卡 + disk_access 路径，无此问题)。
+
+  Q: 格式符警告 %lu vs %u
+  A: nRF52840 是 32-bit ARM, uint32_t 是 unsigned int (4字节)
+     应使用 %u 而非 %lu (long unsigned int, 通常是 8 字节)
+
+  Q: fs_unmount 类型不匹配
+  A: Zephyr v3.2.4 的 fs_unmount() 传入 fs_mount_t* 指针, 非 mnt_point 字符串
+     需保存 fs_mount_t 结构体, 卸载时传入其指针
+
+  Q: 采集线程空转 / Packet pool 快速耗尽
+  A: k_poll(K_POLL_TYPE_SEM_AVAILABLE) 只检测 sem 可用，不消耗 sem。
+     修复: k_poll 返回后必须调用 k_sem_take(&acq_sem, K_NO_WAIT) 消耗信号量。
+
+  Q: BLE TX 线程不消费 FIFO 数据
+  A: k_poll(K_POLL_TYPE_FIFO_DATA_AVAILABLE) 在此场景下不可靠。
+     修复: BLE TX 线程改用 k_fifo_get(fifo, K_MSEC(100)) 替代 k_poll。
+
+  Q: OTA 上传卡在 "validating" 不动
+  A: 鸿蒙系统手机与 nRF Device Manager 不兼容。在官方 l9_e5 示例上也复现。
+     修复: 使用 Android 11+ 手机测试 OTA。
+
+  Q: MCUBoot 报 "Image not found"
+  A: pm_static.yml 中定义了 mcuboot_pad 为静态分区，导致 mcuboot_primary 的
+     span 跳过了 pad，MCUBoot 在错误地址查找镜像头。
+     修复: 不要在 pm_static.yml 中定义 mcuboot_pad，让它作为动态 gap。
+
+  Q: Partition Manager 报 "Incorrect amount of gaps"
+  A: pm_static.yml 必须恰好留一个 gap 给动态分区 (mcuboot_primary)。
+     如果有两个 gap，需要扩展相邻分区或调整地址来消除多余 gap。
+
+  Q: BLE 广播报 "Too big advertising data"
+  A: BLE 广播数据限制 31 字节。两个 128-bit UUID (各 16+2=18 字节) 共 36 字节超限。
+     修复: SMP UUID 放 ad[]，ECG UUID + 名称放 sd[] (扫描响应数据无 31B 限制)。
+
+  Q: MCUBoot 编译溢出 FLASH region
+  A: MCUBoot 开启 LOG 后体积增大。swap-move 模式比 Direct XIP 代码更多。
+     修复: 扩大 mcuboot 分区 (如 48KB→56KB) 或降低日志级别。
+
+  Q: 分区变化后 OTA 不工作
+  A: 分区地址变化后必须 pristine build (-p 标志)，增量编译会导致新旧地址不一致。
+
+  Q: OTA 固件包应该用哪个文件
+  A: 使用 build/dfu_application.zip，不要使用 build/deom_ble/zephyr/ 下的 bin。
+     dfu_application.zip 包含正确放置在 secondary slot 的签名固件。
+
+================================================================================
+13 仿真数据发生器（临时测试功能）
+================================================================================
+
+  本节为无 LH001-91 传感器时的 BLE 数据流测试功能。
+  ⚠ 注意: 接上真实心电传感器芯片后，删除本节内容及对应代码。
+
+  13.1 功能说明
+
+    使用 k_timer 定时器模拟 DRDY 中断，产生正弦波假数据替代真实采样。
+    数据格式与真实 ECG 数据完全一致（2B seq + 20×3B samples = 62 bytes），
+    手机端无需区分仿真/真实数据。
+
+  13.2 修改文件清单
+
+    src/03_srv/svc_ecg_acq.c — 核心实现:
+      - simulation_mode 标志 — 控制真实/仿真数据源切换
+      - sim_drdy_timer — k_timer 定时器，250Hz=4ms / 500Hz=2ms 周期
+        回调中 k_sem_give(&acq_sem) 与真实 DRDY ISR 完全一致
+      - sim_sine_table[64] — 64 点正弦查找表，幅度 ±198575
+        250Hz 采样率下产生 ~3.9Hz 正弦波
+      - generate_sim_sample() — 基于查找表产生假采样值，无浮点运算
+      - 采集线程中根据 simulation_mode 选择假数据或 drv_afe_read_sample()
+      - start 时仿真模式启动定时器替代 drv_afe_start_convert()
+      - stop 时仿真模式停止定时器替代 drv_afe_stop_convert()
+      - svc_ecg_acq_set_simulation(bool) — 外部接口
+
+    src/03_srv/svc_ecg_acq.h — 新增声明:
+      - void svc_ecg_acq_set_simulation(bool enable)
+
+    00_common/app_config.h — 新增命令:
+      - #define ECG_CMD_START_SIM  0x06
+
+    src/02_app/app_ecg_monitor.c — 命令处理:
+      - ECG_CMD_START_SIM (0x06) — 启用仿真模式 + 启动采集 + BLE 发送
+      - ECG_CMD_STOP 和断连时重置 simulation_mode = false
+
+    src/03_srv/svc_ecg_ble.c — BLE TX 线程同步修复:
+      - 移除 k_poll(FIFO_DATA_AVAILABLE)，改用 k_fifo_get(K_MSEC(100))
+      - 停止机制改为 self-suspend + tx_stop_ack_sem 确认
+
+  13.3 仿真数据参数
+
+    ┌──────────────┬──────────────────────────────────────────────┐
+    │ 参数          │ 值                                           │
+    ├──────────────┼──────────────────────────────────────────────┤
+    │ 波形          │ 正弦波 (64 点查找表)                          │
+    │ 幅度          │ ±198575 (24-bit 有符号)                      │
+    │ 频率 (250Hz)  │ ~3.9Hz (250/64 ≈ 3.9Hz)                     │
+    │ 频率 (500Hz)  │ ~7.8Hz (500/64 ≈ 7.8Hz)                     │
+    │ 定时器周期     │ 250Hz: 4ms, 500Hz: 2ms                      │
+    │ 数据包格式     │ 2B seq + 20×3B = 62 bytes (与真实一致)       │
+    └──────────────┴──────────────────────────────────────────────┘
+
+  13.4 手机端测试流程
+
+    1. nRF Connect 扫描连接 "ECG_Monitor"
+    2. 找到 ECG Service (UUID EEEE0100...)
+    3. 在 ECG Data 特征值 (UUID EEEE0200...) 上启用 Notify (CCC → 0x0001)
+    4. 向 ECG Control 特征值 (UUID EEEE0300...) 写入 0x06
+       → 开始接收正弦波数据包
+    5. 向 ECG Control 写入 0x02 → 停止
+
+  13.5 需要删除的代码标记
+
+    接上真实 LH001-91 传感器后，删除以下内容:
+    - svc_ecg_acq.c: simulation_mode, sim_drdy_timer, sim_sine_table[64],
+      generate_sim_sample(), svc_ecg_acq_set_simulation(),
+      采集线程中 simulation_mode 分支, start/stop 中仿真分支
+    - svc_ecg_acq.h: svc_ecg_acq_set_simulation() 声明
+    - common/app_config.h: ECG_CMD_START_SIM 定义
+    - app_ecg_monitor.c: ECG_CMD_START_SIM case 分支,
+      STOP/断连中的 svc_ecg_acq_set_simulation(false) 调用
+    - 本文档第 13 节
+
+================================================================================
+14 版本历史
+================================================================================
+
+  V5.0 (2026.04.21):
+    - 新增 FOTA 空中固件升级功能 (MCUBoot + MCUmgr SMP over BLE)
+    - MCUBoot 模式: swap-using-move (对齐 Nordic 官方 l9_e5 示例)
+    - 一键 FOTA 配置: CONFIG_NCS_SAMPLE_MCUMGR_BT_OTA_DFU=y
+    - 新增 pm_static.yml: 内部 Flash 分区锁定
+      mcuboot 56KB + slot0/slot1 各 468KB (等大) + littlefs 32KB
+    - 新增 sysbuild.conf: SB_CONFIG_BOOTLOADER_MCUBOOT=y
+    - 新增 sysbuild/mcuboot/prj.conf: MCUBoot 编译配置
+      RTT 调试日志 + CBPRINTF_NANO + PICOLIBC 体积优化
+    - 新增 VERSION 文件: Zephyr 5 字段版本号格式
+    - BLE 广播数据重构: SMP UUID 放 ad[], ECG UUID + 名称放 sd[]
+      解决 31 字节广播数据限制
+    - 日志模式: LOG_MODE_IMMEDIATE → LOG_MODE_DEFERRED
+    - ENT 层移除 boot_set_confirmed() 和 bootutil 依赖
+      swap-move 模式由 NCS 自动确认镜像
+    - 发现 OTA 卡 validating 是鸿蒙手机兼容性问题，非固件 bug
+    - 新增 NCS 配置: CONFIG_NCS_SAMPLES_DEFAULTS=y, CONFIG_STACK_CANARIES=y
+
+  V4.1 (2026.04.16):
+    - 简化 AFE 驱动架构: 删除 hal_ecg_afe.h + drv_ecg_afe.c + drv_ecg_afe.h
+      drv_lh00191.h/c 直接暴露 drv_afe_* 接口，消除零价值透传层
+    - drv_lh00191.c 函数重命名: hal_afe_* → drv_afe_*
+    - drv_board.c: hal_afe_init → drv_afe_init
+    - 新增 WS2812 RGB LED 驱动: drv_ws2812.h/c
+      基于 Zephyr 原生 led_strip API, SPI2 P0.17
+    - SPI2 用途变更: LSM6DS3TR-C 预留 → WS2812 RGB LED
+    - 新增 drv_afe_get_drdy_pin() 接口 (SRV 无需含 hal_board.h)
+
+  V4.0 (2026.04.15):
+    - 重构为六层架构: Common / ENT / APP / SRV / DRV / HAL
+    - 严格单向依赖: ENT→APP→SRV→DRV→HAL，所有层共享 Common
+    - 新增 Common 层: common.h 统一定义 hal_status_t
+    - 新增 ENT 层: ent_main.c 系统入口，只调 app_init() + app_start()
+    - 新增 DRV 封装层: drv_ble / drv_storage / drv_gpio 封装 HAL 接口
+      SRV 层不再直接调用 HAL，消除跨层调用
+    - 链式初始化模式: app_init()→srv_init()→drv_init()→drv_board_init()
+    - HAL 层合并接口+实现: hal/*.h + hal/*_zephyr.c
+    - 删除 hal_types.h: 类型分散到 common.h、hal_gpio.h、hal_ble.h
+    - 板级初始化重命名: hal_board_init() → drv_board_init() (移至 DRV 层)
+    - 目录重命名: service/ → srv/, driver/ → 拆分为 hal/ + drv/
+    - LOG_MODULE_REGISTER 重命名: drv_* → hal_* (HAL 实现文件)
+    - 新增链式初始化文件: app_init.c, srv_init.c, drv_init.c
+
+  V3.0 (2026.04.14):
+    - 架构层间耦合彻底解除: 新增 hal_board.h / hal_ecg_afe.h / hal_i2c.h
+      / hal_storage.h，Service 和 App 层零 driver/ 依赖
+    - AFE 驱动接口重命名: drv_lh00191_* → hal_afe_*
+    - 板级初始化重命名: drv_board_init → hal_board_init
+    - 引脚定义从 driver/ 提升到 hal/hal_board.h
+    - 新增 I2C1 总线 + LIS2DH12 自检
+    - 新增 W25Q32 Flash + LittleFS + 录制模式 + 文件管理
+    - 新增 RECORDING 状态 (四态状态机)
+    - 新增仿真数据发生器 (正弦波, 命令 0x06, 详见第 13 节)
+    - 修复 BLE 悬空指针 (static ble_cbs)
+    - 修复 BT_RX 栈溢出 (4096)
+    - 修复采集线程停止竞态 (stop_ack_sem + 自行挂起)
+    - 修复内存池线程安全 (irq_lock)
+    - 修复文件头偏移量错误 (offset 10→11)
+    - 修复采集线程 sem 未消耗导致空转 (k_sem_take)
+    - 修复 BLE TX 线程 k_poll(FIFO) 不可靠 → 改用 k_fifo_get
+    - 连接参数更新延迟 50ms→500ms (iOS 兼容)
+    - 引脚重分配: SPI3→P0.11-14, I2C1→P0.28/29, SPI0→P0.19-21
+    - 新增 SPI2 LSM6DS3TR-C 预留 (当前禁用)
+
+  V2.0 (2026.04.10):
+    - 全面重构为四层架构 (应用层 → 服务层 → HAL 层 → 驱动层)
+    - 新增 BLE HAL 抽象层 (hal_ble.h / drv_ble_zephyr.c)
+    - 多线程改用 k_poll 事件驱动模型
+    - 修复 SPI CS 控制 GPIO_ACTIVE_LOW 语义问题
+    - 修复 BLE 连接句柄竞态条件 (bt_conn_ref/unref 保护)
+    - 连接参数更新延迟 50ms (iOS 兼容)
+    - 应用层不再直接调用 HAL 接口 (硬件初始化移入 drv_board.c)
+    - GATT attr 索引改为命名常量
+    - 广播参数使用 APP_ADV_INTERVAL_MIN/MAX 自定义值
+
+  V1.0 (2026.04.08):
+    - 初始版本，单线程轮询模型
+    - BLE 通讯初步验证通过
